@@ -64,7 +64,7 @@ def _ok_info(answer="订单处于运输中。"):
     }
 
 
-def fake_ask_ok(question, show_retrieval=False, on_token=None, on_event=None):
+def fake_ask_ok(question, show_retrieval=False, on_token=None, on_event=None, ctx=None):
     if on_event:
         on_event({"type": "thinking"})
         on_event(
@@ -82,7 +82,7 @@ def fake_ask_ok(question, show_retrieval=False, on_token=None, on_event=None):
     return _ok_info()
 
 
-def fake_ask_boom(question, show_retrieval=False, on_token=None, on_event=None):
+def fake_ask_boom(question, show_retrieval=False, on_token=None, on_event=None, ctx=None):
     raise PermissionError("Error code: 403 - Free quota exhausted")
 
 
@@ -146,7 +146,7 @@ check("拼回来等于完整答案", joined == "订单处于运输中。", joine
 # ---------- 4b. 降级路径：整段返回，没有 token 回调 ----------
 
 
-def fake_ask_canned(question, show_retrieval=False, on_token=None, on_event=None):
+def fake_ask_canned(question, show_retrieval=False, on_token=None, on_event=None, ctx=None):
     """模拟真实降级：预设话术整段返回，一次 on_token 都不调。
 
     这是线上 403 时的真实行为 —— 不补这一段，流式客户端会一直空着，
@@ -187,6 +187,49 @@ check("流式错误也有人话", "额度" in str([e for e in events if e["type"
 # ---------- 6. 空问题 / 门禁 ----------
 r = client.post("/chat", json={"question": ""})
 check("空问题 422", r.status_code == 422, str(r.status_code))
+
+# ---------- 7. 多轮：session_id 决定有没有历史 ----------
+seen = []
+
+
+def fake_ask_record(question, show_retrieval=False, on_token=None, on_event=None, ctx=None):
+    seen.append(ctx)
+    if on_token:
+        on_token("好的。")
+    info = _ok_info()
+    info["answer"] = "好的。"
+    return info
+
+
+rag.ask = fake_ask_record
+
+r = client.post("/chat", json={"question": "我的订单 ORD20261115002 到哪了"})
+check("不传 session_id 仍是单轮", seen[-1] is None, str(seen[-1]))
+
+s = client.post("/session")
+check("/session 发号 200", s.status_code == 200, str(s.status_code))
+sid = s.json().get("session_id")
+check("发出来的是非空 id", bool(sid), str(sid))
+
+try:
+    client.post("/chat", json={"question": "我的订单 ORD20261115002 到哪了", "session_id": sid})
+    client.post("/chat", json={"question": "那这个能退吗", "session_id": sid})
+except Exception as e:  # noqa: BLE001
+    check("带 session_id 的两次请求没炸", False, repr(e))
+
+first, second = seen[-2], seen[-1]
+check("第一轮没有历史（还没答过）", first is not None and first.messages == [], str(first))
+check("第二轮带上了第一轮", second is not None and len(second.messages) == 2, str(second))
+check("历史里的角色是 user/assistant",
+      [m["role"] for m in second.messages] == ["user", "assistant"], str(second))
+# 这条是四层防编造在多轮下的续命线：第 2 轮问题里没有单号，
+# 白名单必须从历史里的「用户说过的话」拿到它，否则正确的工具调用会被拦掉。
+check("白名单里带得到第 1 轮的单号", "ORD20261115002" in second.user_text, second.user_text)
+check("白名单不含模型说过的话", "好的。" not in second.user_text, second.user_text)
+
+st = client.get(f"/session/{sid}").json()
+check("会话进度报得出来", st.get("turns") == 2, str(st))
+check("进度不含正文", "ORD20261115002" not in str(st), str(st))
 
 g = client.get("/eval/retrieval")
 check("/eval/retrieval 200", g.status_code == 200, str(g.status_code))

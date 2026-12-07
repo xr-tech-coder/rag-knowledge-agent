@@ -40,19 +40,25 @@ jobs:
 
       - name: 导入检查
         # 报 NameError / ImportError 的地方，通常是改了签名没改调用方
-        run: python -c "import retrieval, hybrid, tools, rag; print('import ok')"
+        run: python -c "import retrieval, hybrid, tools, session, rag; print('import ok')"
 
       - name: 降级链离线断言
-        # 12 项：缓存指纹、403 降级、降级不入缓存、代码 bug 不许被吞
+        # 10 项：缓存指纹、403 降级、降级不入缓存、代码 bug 不许被吞
         run: python eval/test_degrade.py
 
+      - name: 会话层断言
+        # 36 项：裁剪规则、摘要不含全文、白名单只认用户的话、TTL、并发、单轮结构不变
+        # 特意不带模型：多轮最容易错的地方是「喂什么」而不是「喂给谁」，那部分纯逻辑
+        run: python eval/test_session.py
+
       - name: 检索层门禁
-        # 纯 BM25，不调 embedding：库内 74/78、top1 71/78、平均取回 965 字
+        # 纯 BM25，不调 embedding：库内 74/77、top1 71/77、平均取回 964 字
+        # 分母 77 = 100 − 22 道应拒答（检索层不判） − 1 道无标准来源（走工具题）
         # 低于基线即红 —— 切分和 tokenize 最容易在界面上看不出来地改坏召回
         run: python eval/eval_retrieval.py
 
       - name: HTTP 接口断言
-        # 31 项，全用桩：SSE 帧格式、故障转 503、工具摘要不含个人信息、降级不空屏
+        # 41 项，全用桩：SSE 帧格式、故障转 503、工具摘要不含个人信息、降级不空屏
         # 不调模型 —— 接口层的错（字段改名、状态码写错）本来就不该靠跑模型才发现
         run: python eval/test_api.py
 

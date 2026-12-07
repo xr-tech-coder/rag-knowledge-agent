@@ -22,6 +22,10 @@ import streamlit as st
 # 错误翻译与 HTTP 服务层共用一份：两边各写一份，文案会慢慢对不上。
 from errors import friendly_error
 
+# 会话层：只管历史和裁剪。界面拿 thread_id 找历史，不自己存 messages 的副本 ——
+# 存两份迟早不一致（界面按条渲染、模型按裁剪后喂，两者本来就不是同一份数据）。
+import session
+
 # 托管平台（Streamlit Cloud / Hugging Face）的密钥放在平台自己的 Secrets 里，
 # 不会自动变成环境变量。必须在 import rag 之前注入 —— rag 是在模块级就读
 # API_KEY / BASE_URL / MODEL 的，晚一步读到的就是默认值（DeepSeek 的地址 + 空 key），
@@ -249,6 +253,9 @@ def ask_and_render(question):
     with st.chat_message("user"):
         st.markdown(question)
 
+    # 历史在提问之前取：这一轮还没答案，所以拼出来的历史自然不含自己。
+    ctx = session.ctx(st.session_state.thread_id, question)
+
     with st.chat_message("assistant"):
         # 过程区要在正文上方：先创建的先渲染，顺序反了轨迹会跑到答案下面
         trace_box = st.empty()
@@ -267,7 +274,11 @@ def ask_and_render(question):
 
         try:
             info = rag.ask(
-                question, show_retrieval=False, on_token=on_token, on_event=on_event
+                question,
+                show_retrieval=False,
+                on_token=on_token,
+                on_event=on_event,
+                ctx=ctx,
             )
         except Exception as e:
             # 不接这个异常，界面就是一段 traceback。
@@ -294,13 +305,33 @@ def ask_and_render(question):
         render_metrics(msg)
         render_tools(msg)
         render_sources(msg)
+        # 把裁剪结果显式说出来：看不见的裁剪等于调试时的黑箱，
+        # 而且在面试里这也是「我量化过上下文成本」的物证。
+        if not ctx.empty:
+            note = f"本轮带入 {ctx.meta['turns']} 轮历史"
+            if ctx.meta["summarized"]:
+                note += f"，更早 {ctx.meta['summarized']} 轮压成索引"
+            if ctx.meta["dropped"]:
+                note += f"，丢弃 {ctx.meta['dropped']} 条索引"
+            if ctx.meta["overflow"]:
+                note += "（单轮超预算，优先保住最近一轮）"
+            st.caption(note)
 
     st.session_state.messages.append(msg)
+    # 存进会话层的是这一轮的问答，不含检索资料 —— 资料会过期，答案的引用由界面另存。
+    # 降级话术（转人工 / 预设答复）不进历史：把「自动答复暂时不可用」当成自己上一轮的
+    # 回答喂回去，下一轮模型会顺着这句话继续道歉，而不是回答新问题。
+    if info.get("mode") != "degraded":
+        session.append(st.session_state.thread_id, question, info["answer"])
     st.session_state.total_cost += info["cost"]
     st.session_state.total_q += 1
 
 
 # ---------------- 侧边栏 ----------------
+# thread_id 要在侧边栏之前就有：侧边栏要读「多轮记忆：N 轮」。
+# 放到主区那组 setdefault 里，第一次渲染时侧边栏读到的是 None，会显示 0 轮。
+st.session_state.setdefault("thread_id", session.new_thread())
+
 with st.sidebar:
     st.subheader("检索设置")
 
@@ -345,10 +376,15 @@ with st.sidebar:
     total_cost = st.session_state.get("total_cost", 0.0)
     total_q = st.session_state.get("total_q", 0)
     st.caption(f"本次会话：{total_q} 问 · 累计 ￥{total_cost:.4f}")
+    turns = session.stats(st.session_state.get("thread_id")).get("turns", 0)
+    st.caption(f"多轮记忆：{turns} 轮（最近 3 轮全文，更早压成索引）")
     if st.button("清空对话", use_container_width=True):
         st.session_state.messages = []
         st.session_state.total_cost = 0.0
         st.session_state.total_q = 0
+        # 换一个 thread_id：历史在会话层里，只清界面的 messages 等于没清，
+        # 下一句还会带着上一段对话去问模型。
+        st.session_state.thread_id = session.new_thread()
         st.rerun()
 
     # 缓存跟着配置指纹失效，改档位不用手动清。留这个按钮是给"我就想看一次

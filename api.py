@@ -12,6 +12,8 @@
 端点
 ----
 GET  /healthz           存活 + 索引规模 + 生效配置（含缓存指纹）
+POST /session           新建会话，返回 session_id（多轮用）
+GET  /session/{id}      会话进度（只回轮数与字符数，不回正文）
 POST /chat              完整答案 + 指标，非流式
 POST /chat/stream       SSE：token 逐段推，工具事件单独推
 GET  /eval/retrieval    跑检索层门禁，返回统计与是否达标（零 API 成本）
@@ -34,6 +36,8 @@ import json
 import queue
 import threading
 from typing import Optional
+
+import session
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -66,6 +70,12 @@ app = FastAPI(
 
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=500, description="用户问题")
+    session_id: Optional[str] = Field(
+        None,
+        max_length=64,
+        description="会话 id。不传 = 单轮无状态（和加多轮之前完全一样）；"
+        "传了则带上该会话最近几轮的历史。用 POST /session 新建。",
+    )
 
 
 class ToolTrace(BaseModel):
@@ -153,11 +163,33 @@ def healthz():
     }
 
 
+@app.post("/session")
+def create_session():
+    """新建一个会话，返回 session_id。
+
+    为什么要有这个端点，而不是让客户端自己编 id：
+    历史存在服务进程内存里，客户端编一个没见过的 id 只会得到空历史 ——
+    看着像「多轮不生效」，其实是 id 从来没被服务端承认过。
+    由服务端发号，客户端只负责存下来。
+    """
+    tid = session.new_thread()
+    return {"session_id": tid, "turns": 0}
+
+
+@app.get("/session/{session_id}")
+def get_session(session_id: str):
+    """查会话进度。只回轮数和字符数，不回正文 —— 日志和监控里不该出现用户提问。"""
+    return session.stats(session_id)
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     """非流式。适合脚本、评测、以及不需要逐字看的调用方。"""
+    ctx = session.ctx(req.session_id, req.question) if req.session_id else None
     try:
-        info = rag.ask(req.question, show_retrieval=False, on_token=lambda s: None)
+        info = rag.ask(
+            req.question, show_retrieval=False, on_token=lambda s: None, ctx=ctx
+        )
     except Exception as e:  # noqa: BLE001
         # 统一 503：上游（模型/额度/网络）挂了，客户端的正确反应都是「稍后重试」。
         # 用 500 会让人以为是我们的 bug，跑去查代码。
@@ -165,7 +197,18 @@ def chat(req: ChatRequest):
             status_code=503,
             detail={"message": friendly_error(e), "error_type": type(e).__name__},
         ) from e
+    _remember(req.session_id, req.question, info)
     return _public(info)
+
+
+def _remember(session_id, question, info):
+    """把这一轮写进会话历史。两处调用（/chat 和 /chat/stream）共用。
+
+    降级话术不进历史：把「自动答复暂时不可用」当成模型自己上一轮的回答喂回去，
+    下一轮它会顺着这句话继续道歉，而不是回答新问题。
+    """
+    if session_id and info and info.get("mode") != "degraded":
+        session.append(session_id, question, info.get("answer") or "")
 
 
 @app.post("/chat/stream")
@@ -175,7 +218,11 @@ def chat_stream(req: ChatRequest):
     实现上有个必须说清的点：rag.ask 是阻塞的，on_token 是同步回调，
     直接在生成器里 yield 拿不到它。所以起一个线程跑 ask，回调把事件塞进队列，
     这里从队列往外吐。少了这层，就只能等全文生成完一次性返回 —— 那就不叫流式了。
+
+    多轮：带 session_id 时会取出该会话的历史。历史薄薄一层（最近 3 轮全文），
+    所以和单轮走同一条 SSE 通道，不额外加事件类型。
     """
+    ctx = session.ctx(req.session_id, req.question) if req.session_id else None
 
     def event_stream():
         q = queue.Queue()
@@ -190,7 +237,11 @@ def chat_stream(req: ChatRequest):
         def work():
             try:
                 box["info"] = rag.ask(
-                    req.question, show_retrieval=False, on_token=on_token, on_event=on_event
+                    req.question,
+                    show_retrieval=False,
+                    on_token=on_token,
+                    on_event=on_event,
+                    ctx=ctx,
                 )
             except Exception as e:  # noqa: BLE001
                 box["err"] = e
@@ -227,6 +278,7 @@ def chat_stream(req: ChatRequest):
                 {"type": "error", "message": friendly_error(e), "error_type": type(e).__name__}
             )
         else:
+            _remember(req.session_id, req.question, box.get("info"))
             yield _sse({"type": "done", "info": _public(box["info"]).model_dump()})
 
     return StreamingResponse(

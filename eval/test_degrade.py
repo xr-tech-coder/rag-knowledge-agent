@@ -45,19 +45,19 @@ def _ok_info(answer="测试答案", cost=0.004):
     }
 
 
-def fake_ok(question, show_retrieval, emit, t0):
+def fake_ok(question, show_retrieval, emit, t0, ctx=None):
     emit("测试答案")
     return _ok_info()
 
 
-def fake_403(question, show_retrieval, emit, t0):
+def fake_403(question, show_retrieval, emit, t0, ctx=None):
     # 模仿真实异常：类型名是 PermissionDeniedError，消息里带 403
     raise type("PermissionDeniedError", (Exception,), {})(
         "Error code: 403 - Free quota exhausted"
     )
 
 
-def fake_bug(question, show_retrieval, emit, t0):
+def fake_bug(question, show_retrieval, emit, t0, ctx=None):
     raise NameError("name 'BM25' is not defined")
 
 

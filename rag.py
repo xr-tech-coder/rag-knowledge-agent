@@ -400,8 +400,8 @@ def _stream_once(client, messages, tools=None, on_token=None):
     return "".join(pieces), [slots[k] for k in sorted(slots)], usage, first_at
 
 
-def _dispatch_checked(T, call, question):
-    """工具参数校验：模型要查的单号，必须在用户原话里出现过。
+def _dispatch_checked(T, call, question, whitelist=None):
+    """工具参数校验：模型要查的单号，必须在用户说过的话里出现过。
 
     工具层能拦住「越权」，拦不住「凭空造出来的参数」。实测：用户只说了
     「我的快递到哪了」，模型把 schema 里的示例单号当默认值填进去，工具照单执行，
@@ -409,6 +409,15 @@ def _dispatch_checked(T, call, question):
     这条判断比 schema 措辞硬：prompt 能劝，代码能拦，而这里连工具都还没进。
 
     成本只有一次字符串比对，不加 token、不加请求。
+
+    whitelist（多轮才传）：用户在本会话里说过的话。单轮时是 None，只比对本轮问题。
+    为什么必须扩：第 2 轮「那这个能退吗」里没有单号，单号在第 1 轮的用户话里，
+    只比对 question 会把**正确**的调用拦掉，用户会觉得「刚说过就忘了」。
+
+    为什么只能扩到用户的话：session.user_text 只拼 user 角色。
+    如果把 assistant 的历史回答也算进来，模型第 2 轮编一个单号、
+    第 3 轮就能凭「历史里出现过」让它变成合法参数 —— 四层防编造当场破防。
+    也就是说，这条扩的是「用户记得什么」，不是「模型说过什么」。
 
     返回 (status, 文本)，status 供界面显示「✓ 已查到 / ✗ 被拦下」。
     """
@@ -418,7 +427,8 @@ def _dispatch_checked(T, call, question):
         return T.dispatch_ex(call["name"], call["arguments"])  # 参数不合法交给 dispatch 报错
 
     oid = (args.get("order_id") or "").strip().upper()
-    if oid and oid not in question.upper():
+    said = (whitelist or question).upper()
+    if oid and oid not in said:
         return "blocked", (
             f"用户没有提供订单号 {oid}。不要自己编造，也不要拿示例单号顶替 —— "
             "请先向用户询问他的订单号，拿到之后再查。"
@@ -426,7 +436,35 @@ def _dispatch_checked(T, call, question):
     return T.dispatch_ex(call["name"], call["arguments"])
 
 
-def _ask_with_tools(question, show_retrieval, emit, t0, on_event=None):
+def _build_messages(system, hits, question, ctx=None):
+    """拼这次请求的 messages。两条问答路径共用，免得只改了一条。
+
+    单轮（ctx 为空）走第一个分支，结果和加多轮之前逐字节一致 ——
+    100 题评测就是单轮跑的，口径不能因为加功能而漂。
+
+    多轮时顺序是 system（含摘要 + 历史边界声明）→ 历史轮次 → 本轮。
+    只有**本轮**带【资料】：历史里存的是当时的问答，不含当时取回的片段，
+    否则过期政策会跟着历史一起被喂回去（见 session.py 第 1 条约束）。
+
+    边界声明那句是补出来的，起因是一次冒烟实测：前两轮在聊订单，第 3 轮问
+    「你们老板的手机号」——无历史时答「转人工确认」，带历史后答「我无权查看
+    其他客户的订单信息」。没泄漏，但把无关问题拉进了上一轮话题。详见
+    session._HISTORY_BOUNDARY 与 docs/badcase.md 第 7 条。
+    """
+    if ctx is None or ctx.empty:
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": build_user_msg(build_context(hits), question)},
+        ]
+    msgs = [{"role": "system", "content": system + ctx.summary_block() + ctx.history_block()}]
+    msgs.extend(ctx.messages)
+    msgs.append(
+        {"role": "user", "content": build_user_msg(build_context(hits), question)}
+    )
+    return msgs
+
+
+def _ask_with_tools(question, show_retrieval, emit, t0, on_event=None, ctx=None):
     """带工具调用的问答。
 
     资料和工具同时给模型，让它自己选 —— 不做「这题该不该查订单」的规则判断。
@@ -446,13 +484,7 @@ def _ask_with_tools(question, show_retrieval, emit, t0, on_event=None):
     t_retrieval = time.perf_counter() - t0
     _show_hits(hits, show_retrieval)
 
-    messages = [
-        {"role": "system", "content": SYSTEM + SYSTEM_TOOLS},
-        {
-            "role": "user",
-            "content": build_user_msg(build_context(hits), question),
-        },
-    ]
+    messages = _build_messages(SYSTEM + SYSTEM_TOOLS, hits, question, ctx)
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
     inp = out = 0
@@ -495,7 +527,9 @@ def _ask_with_tools(question, show_retrieval, emit, t0, on_event=None):
             }
         )
         for i, c in enumerate(calls):
-            status, result = _dispatch_checked(T, c, question)
+            status, result = _dispatch_checked(
+                T, c, question, ctx.user_text if ctx is not None else None
+            )
             # 单号单独解出来：界面要显示"查了哪个单"，不该让前端再解析一遍 JSON
             try:
                 _args = json.loads(c["arguments"] or "{}")
@@ -565,7 +599,7 @@ def _ask_with_tools(question, show_retrieval, emit, t0, on_event=None):
     }
 
 
-def _ask_basic(question, show_retrieval, emit, t0):
+def _ask_basic(question, show_retrieval, emit, t0, ctx=None):
     """不开工具的那条路：检索 → 拼资料 → 流式生成。
 
     从原 ask() 抽出来的，行为没有任何改动。调度（缓存 / 降级）现在在 ask() 那一层，
@@ -578,11 +612,7 @@ def _ask_basic(question, show_retrieval, emit, t0):
     t_retrieval = time.perf_counter() - t0
     _show_hits(hits, show_retrieval)
 
-    context = build_context(hits)
-    messages = [
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": build_user_msg(context, question)},
-    ]
+    messages = _build_messages(SYSTEM, hits, question, ctx)
 
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
     kwargs = dict(
@@ -680,13 +710,20 @@ def _fingerprint():
     return f"{MODEL}|{HYBRID}|{RERANK}|{TOOLS}|{n}"
 
 
-def _cache_key(question):
-    raw = f"{_fingerprint()}|{question.strip()}"
+def _cache_key(question, extra=""):
+    """extra 是多轮的历史指纹。
+
+    单轮时 extra 是空串，键和以前一模一样 —— 这样加了多轮之后，
+    原有的缓存行为和 100 题评测口径都不会变。
+    多轮时必须带上：同一个「那这个能退吗」在不同会话指向不同订单，
+    只按 question 做键会让第二个会话拿到第一个会话的答案。
+    """
+    raw = f"{_fingerprint()}|{question.strip()}|{extra}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
-def _cache_get(question):
-    info = _CACHE.get(_cache_key(question))
+def _cache_get(question, extra=""):
+    info = _CACHE.get(_cache_key(question, extra))
     if info is None:
         return None
     hit = dict(info)
@@ -701,10 +738,10 @@ def _cache_get(question):
     return hit
 
 
-def _cache_put(question, info):
+def _cache_put(question, info, extra=""):
     if len(_CACHE) >= _CACHE_MAX:
         _CACHE.pop(next(iter(_CACHE)))   # dict 有序，删最早那条
-    _CACHE[_cache_key(question)] = info
+    _CACHE[_cache_key(question, extra)] = info
 
 
 # 预设话术：只覆盖关键词组合非常明确的几道高频题，内容是知识库原文的摘录。
@@ -794,7 +831,7 @@ def _degraded(question, e, t0):
     }
 
 
-def ask(question, show_retrieval=True, on_token=None, on_event=None):
+def ask(question, show_retrieval=True, on_token=None, on_event=None, ctx=None):
     """一次完整的 RAG 问答，返回 dict。
 
     这一层只管调度：缓存 → 真调用 → 降级。真正的问答在 _ask_basic / _ask_with_tools，
@@ -802,12 +839,15 @@ def ask(question, show_retrieval=True, on_token=None, on_event=None):
 
     on_token: 流式回调，收到就吐一个字符串片段。默认直接打到终端。
     on_event: 过程事件，不开工具时不会被调用。
+    ctx: 多轮的历史上下文（session.Ctx）。不传 = 单轮，行为和加多轮之前完全一致；
+         100 题评测走的就是这条，所以口径不会因为加功能而变。
     """
     emit = on_token or (lambda s: print(s, end="", flush=True))
     t0 = time.perf_counter()
+    hist = ctx.fingerprint() if ctx is not None else ""
 
     # ---------- 第 0 步：缓存 ----------
-    hit = None if NO_CACHE else _cache_get(question)
+    hit = None if NO_CACHE else _cache_get(question, hist)
     if hit is not None:
         if on_event:
             on_event({"type": "cache"})
@@ -819,9 +859,11 @@ def ask(question, show_retrieval=True, on_token=None, on_event=None):
     # ---------- 第 1 步：真调用 ----------
     try:
         if TOOLS == "1":
-            info = _ask_with_tools(question, show_retrieval, emit, t0, on_event)
+            info = _ask_with_tools(
+                question, show_retrieval, emit, t0, on_event, ctx
+            )
         else:
-            info = _ask_basic(question, show_retrieval, emit, t0)
+            info = _ask_basic(question, show_retrieval, emit, t0, ctx)
     except Exception as e:  # noqa: BLE001
         if not _is_service_fault(e):
             raise          # 代码 bug 照原样抛，不许被降级掩盖
@@ -829,7 +871,7 @@ def ask(question, show_retrieval=True, on_token=None, on_event=None):
     else:
         # 只缓存成功的结果。把降级结果也缓存起来，等于额度恢复了还在返"转人工"。
         if not NO_CACHE:
-            _cache_put(question, info)
+            _cache_put(question, info, hist)
 
     return info
 
