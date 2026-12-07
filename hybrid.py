@@ -144,6 +144,13 @@ def evaluate(search_fn, cases, chunks, bm25, vecs, qvecs):
             out_scores.append(top1)
             continue
 
+        # 无标准来源的题（架构改为走工具后，正确答案不再是「答出某个片段」）：
+        # 检索层没有可判依据，既不算通过也不算失败。
+        # 与 retrieval.run_golden 保持同一口径 —— 两处判定一旦分叉，bench 和主链路
+        # 会算出不同的分母（78 vs 77），对照表就不可比了。
+        if not case.get("expected_sources"):
+            continue
+
         n_in += 1
         want_src = case.get("expected_sources", [])
         got_src = [s for s, _, _ in hits]
