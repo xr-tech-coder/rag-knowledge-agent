@@ -1,6 +1,8 @@
 # 虚拟环境：绝不能提交
 .venv/
 venv/
+# 框架对照实验专用环境（chromadb 等约 400MB，只在本地 bench 用）
+.venv-bench/
 
 # 密钥：绝不能提交
 .env
@@ -32,3 +34,4 @@ eval/smoke10_result.csv
 # 本地模型权重与依赖缓存：1GB 级，绝不进仓库
 .models/
 .cache/
+bench/.chroma/
