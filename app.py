@@ -369,7 +369,6 @@ with st.sidebar:
     st.divider()
     st.caption(f"知识库：{n_docs} 份文档 / {n_chunks} 个片段")
     st.caption(f"模型：{rag.MODEL}")
-    st.caption(f"接口：{rag.BASE_URL}")
     st.caption(f"温度：{rag.TEMPERATURE} · 思考：{'开' if rag.THINK == '1' else '关'}")
 
     st.divider()
